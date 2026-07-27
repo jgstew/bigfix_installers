@@ -1,0 +1,174 @@
+#!/bin/sh
+# besclient-setup - configure and start the BigFix client (BESClient).
+#  Shipped by the besagent-bootstrap companion packages (deb and rpm build this
+#  same file in from shared/); safe to re-run.
+#
+#  Configuration is discovered "nearby", the way the macOS/Windows BigFix
+#  installers look next to the installer file:
+#    1. an existing besclient.config next to the companion package file, then
+#       in the invoking working directory -> installed as-is
+#    2. else a clientsettings.cfg in those same locations -> besclient.config
+#       is generated from it (same transform install_bigfix.sh performs)
+#  Package managers run maintainer scripts from "/" and do not pass the package
+#  path, so both locations are recovered from /proc process ancestry: the
+#  apt/dpkg/dnf ancestor's command line names the package file, and its cwd is
+#  the invoking working directory.
+#
+#  Then the client is started via systemd or init.d when available, else
+#  /opt/BESClient/bin/BESClient is launched directly (containers, no-init
+#  hosts). If configuration was just installed and the client is already
+#  running (the vendor postinst starts it before config exists), it is
+#  restarted so the settings actually apply.
+#  Set StartBigFix=false in the environment to skip the start step.
+CONF=/var/opt/BESClient/besclient.config
+MASTHEAD=/etc/opt/BESClient/actionsite.afxm
+
+besclient_running() {
+  # /proc scan first: needs no external tools (minimal containers often lack
+  #  both ps and pgrep entirely)
+  if grep -lx BESClient /proc/[0-9]*/comm >/dev/null 2>&1; then
+    return 0
+  fi
+  if command -v pgrep >/dev/null 2>&1; then
+    pgrep -x BESClient >/dev/null 2>&1
+  elif command -v ps >/dev/null 2>&1; then
+    ps -e 2>/dev/null | grep -q '[B]ESClient'
+  else
+    return 1
+  fi
+}
+
+ppid_of() { awk '{print $4}' "/proc/$1/stat" 2>/dev/null; }
+
+# print the invoking user's working directory: our own $PWD unless the package
+#  manager reset it to "/", in which case the nearest ancestor's cwd. The walk
+#  INCLUDES pid 1: in a container the invoking shell often IS pid 1 (and some
+#  processes' cwd links, e.g. apt-get's, are unreadable and get skipped).
+invoking_cwd() {
+  if [ "$PWD" != "/" ]; then
+    printf '%s\n' "$PWD"
+    return 0
+  fi
+  pid=$$
+  while [ -n "$pid" ] && [ "$pid" -ge 1 ] 2>/dev/null; do
+    d=$(readlink "/proc/$pid/cwd" 2>/dev/null)
+    if [ -n "$d" ] && [ "$d" != "/" ]; then
+      printf '%s\n' "$d"
+      return 0
+    fi
+    pid=$(ppid_of "$pid")
+  done
+  return 1
+}
+
+# print the directory of the besagent-bootstrap package file named on an
+#  ancestor command line (apt-get/dpkg/dnf/rpm/zypper all keep the path the
+#  user typed). The token is extracted with grep -o so it is found even inside
+#  a shell -c script line. Relative paths resolve against that process's cwd,
+#  falling back to the invoking working directory ($1) when that cwd is
+#  unreadable (apt-get's is). Prints nothing if no ancestor names the package.
+pkg_file_dir() {
+  fallback_base="${1:-}"
+  pid=$$
+  while [ -n "$pid" ] && [ "$pid" -ge 1 ] 2>/dev/null; do
+    if [ -r "/proc/$pid/cmdline" ]; then
+      arg=$(tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null | grep -oE '[^ ]*besagent-bootstrap[^ ]*\.(deb|rpm)' | head -n 1)
+      if [ -n "$arg" ]; then
+        dir=""
+        case "$arg" in
+          /*) dir=$(dirname "$arg") ;;
+          *)  base=$(readlink "/proc/$pid/cwd" 2>/dev/null)
+              [ -n "$base" ] || base="$fallback_base"
+              [ -n "$base" ] && dir=$(dirname "$base/$arg") ;;
+        esac
+        if [ -n "$dir" ] && dir=$(cd "$dir" 2>/dev/null && pwd) && [ -n "$dir" ]; then
+          printf '%s\n' "$dir"
+          return 0
+        fi
+      fi
+    fi
+    pid=$(ppid_of "$pid")
+  done
+  return 1
+}
+
+GENERATED=0
+if [ ! -f "$CONF" ]; then
+  USERCWD=$(invoking_cwd) || USERCWD=""
+  PKGDIR=$(pkg_file_dir "$USERCWD") || PKGDIR=""
+  # skip the cwd candidate when it is the same directory as the package
+  [ -n "$USERCWD" ] && [ "$USERCWD" = "$PKGDIR" ] && USERCWD=""
+
+  # 1. a ready-made besclient.config nearby is used as-is
+  for d in "$PKGDIR" "$USERCWD"; do
+    [ -n "$d" ] && [ -f "$d/besclient.config" ] || continue
+    mkdir -p /var/opt/BESClient
+    cp "$d/besclient.config" "$CONF"
+    chmod 600 "$CONF"
+    GENERATED=1
+    echo "besclient-setup: installed existing besclient.config from $d"
+    break
+  done
+
+  # 2. else generate besclient.config from a nearby clientsettings.cfg
+  if [ ! -f "$CONF" ]; then
+    for d in "$PKGDIR" "$USERCWD"; do
+      [ -n "$d" ] && [ -f "$d/clientsettings.cfg" ] || continue
+      mkdir -p /var/opt/BESClient
+      awk 'BEGIN { print "[Software\\BigFix\\EnterpriseClient]"; print "EnterpriseClientFolder = /opt/BESClient"; print; print "[Software\\BigFix\\EnterpriseClient\\GlobalOptions]"; print "StoragePath = /var/opt/BESClient"; print "LibPath = /opt/BESClient/BESLib"; } index($0, "=") { gsub("=", " "); print "\n[Software\\BigFix\\EnterpriseClient\\Settings\\Client\\" $1 "]\nvalue = " $2;}' "$d/clientsettings.cfg" > "$CONF"
+      chmod 600 "$CONF"
+      GENERATED=1
+      echo "besclient-setup: generated $CONF from $d/clientsettings.cfg"
+      break
+    done
+  fi
+
+  if [ "$GENERATED" = 0 ]; then
+    echo "besclient-setup: note: no besclient.config or clientsettings.cfg found near the package or in the working directory - client will use defaults" >&2
+  fi
+fi
+
+if [ ! -f "$MASTHEAD" ]; then
+  echo "besclient-setup: WARNING: $MASTHEAD not found - the client cannot register without a masthead" >&2
+fi
+
+if [ "${StartBigFix:-}" = "false" ]; then
+  exit 0
+fi
+
+# try the platform service manager; /run/systemd/system only exists when
+#  systemd is actually running as init (so no "Failed to connect to bus"
+#  noise in containers that merely have systemctl installed).
+service_ctl() {
+  if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl "$1" besclient 2>/dev/null && return 0
+  fi
+  if [ -x /etc/init.d/besclient ]; then
+    /etc/init.d/besclient "$1" 2>/dev/null && return 0
+  fi
+  return 1
+}
+
+if besclient_running; then
+  if [ "$GENERATED" = 1 ]; then
+    # restart so the just-installed config is applied
+    if ! service_ctl restart; then
+      # no working service manager: stop the running client, relaunch below
+      PIDS=$(grep -lx BESClient /proc/[0-9]*/comm 2>/dev/null | awk -F/ '{print $3}')
+      if [ -z "$PIDS" ] && command -v pgrep >/dev/null 2>&1; then
+        PIDS=$(pgrep -x BESClient 2>/dev/null)
+      fi
+      [ -n "$PIDS" ] && kill $PIDS 2>/dev/null
+      sleep 2
+    fi
+  fi
+else
+  service_ctl start || true
+fi
+
+if ! besclient_running && [ -x /opt/BESClient/bin/BESClient ]; then
+  echo "besclient-setup: starting /opt/BESClient/bin/BESClient directly (no working service manager)"
+  /opt/BESClient/bin/BESClient &
+fi
+
+exit 0
