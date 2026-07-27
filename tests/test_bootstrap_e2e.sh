@@ -26,6 +26,11 @@
 #  e2e-<test>, so while a phase runs you can watch it with `docker ps` /
 #  `docker logs -f e2e-<test>`.
 #
+# The BUILD phases run in docker-layer-cached toolchain images
+#  (bigfix-e2e-deb-build / bigfix-e2e-rpm-build) so the ~2min toolchain install
+#  is paid once, not per run; `docker rmi` the tags to force a rebuild. The
+#  TARGET phases stay pristine base images on purpose.
+#
 # Prerequisites: docker (with amd64 emulation on non-x86 hosts), network access
 #  to software.bigfix.com and docker hub.
 # Usage:
@@ -83,13 +88,49 @@ grep -q "Starting client version" /var/opt/BESClient/__BESData/__Global/Logs/*.l
 echo "PASS: client started and wrote its log"
 '
 
+# --- cached build images ------------------------------------------------
+# Installing the build toolchain took ~2min per run under amd64 emulation
+#  (dpkg-dev alone pulls the container to 225 packages), while the actual
+#  generator work is ~15s. Bake the toolchain into docker-layer-cached images
+#  instead: reruns cost ~0s, and a rebuild only happens when the Dockerfile
+#  lines below change (docker rmi the tags to force one). The TARGET containers
+#  deliberately stay pristine base images - installing onto a fresh minimal
+#  system is exactly what the tests verify.
+# Both images also preinstall the client's RUNTIME libraries: that is the
+#  documented build-box requirement (dpkg-shlibdeps can only map libraries
+#  that are present; rpm capability verification is instant against the
+#  installed rpm database).
+DEB_BUILD_IMG=bigfix-e2e-deb-build
+RPM_BUILD_IMG=bigfix-e2e-rpm-build
+
+build_image() { # <tag> (dockerfile on stdin)
+  docker build --platform "$PLATFORM" -t "$1" - 2>&1 \
+    | tee "$LOGDIR/image-$1.log" | awk -v p="[image-$1] " '{print p $0; fflush()}'
+  return "${PIPESTATUS[0]}"
+}
+
+build_image "$DEB_BUILD_IMG" <<'EOF' &
+FROM debian:12
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+      dpkg-dev file curl ca-certificates libstdc++6 libdbus-1-3 && \
+    rm -rf /var/lib/apt/lists/*
+EOF
+DEB_IMG_PID=$!
+build_image "$RPM_BUILD_IMG" <<'EOF' &
+FROM almalinux:9
+RUN dnf install -y rpm-build binutils file cpio libstdc++ dbus-libs libacl && \
+    dnf clean all
+EOF
+RPM_IMG_PID=$!
+wait "$DEB_IMG_PID" || { echo "FATAL: failed to build $DEB_BUILD_IMG (log: $LOGDIR/image-$DEB_BUILD_IMG.log)"; exit 1; }
+wait "$RPM_IMG_PID" || { echo "FATAL: failed to build $RPM_BUILD_IMG (log: $LOGDIR/image-$RPM_BUILD_IMG.log)"; exit 1; }
+
 deb_chain() {
   run_logged deb-build \
-    docker run --rm --name e2e-deb-build --platform "$PLATFORM" -v "$REPO:/repo" debian:12 bash -c "
+    docker run --rm --name e2e-deb-build --platform "$PLATFORM" -v "$REPO:/repo" "$DEB_BUILD_IMG" bash -c "
 set -e
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq >/dev/null 2>&1
-apt-get install -y -qq dpkg-dev file curl ca-certificates libstdc++6 >/dev/null 2>&1
 cd /repo/downloads
 [ -f $VENDOR_DEB ] || curl -fSO https://software.bigfix.com/download/bes/$URLMAJORMINOR/$VENDOR_DEB
 bash /repo/deb/make_besagent_deps.sh      /repo/downloads/$VENDOR_DEB /repo/dist
@@ -115,9 +156,8 @@ $ASSERT_TARGET
 
 rpm_chain() {
   run_logged rpm-build \
-    docker run --rm --name e2e-rpm-build --platform "$PLATFORM" -v "$REPO:/repo" almalinux:9 bash -c "
+    docker run --rm --name e2e-rpm-build --platform "$PLATFORM" -v "$REPO:/repo" "$RPM_BUILD_IMG" bash -c "
 set -e
-dnf install -y -q rpm-build binutils file cpio >/dev/null 2>&1
 cd /repo/downloads
 [ -f $VENDOR_RPM ] || curl -fSO https://software.bigfix.com/download/bes/$URLMAJORMINOR/$VENDOR_RPM
 bash /repo/rpm/make_besagent_bootstrap.sh /repo/downloads/$VENDOR_RPM /repo/dist
