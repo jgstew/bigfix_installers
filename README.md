@@ -197,3 +197,4 @@ with `NotASignedMessage` — with a real deployment masthead it keeps running.
 - https://github.com/jgstew/tools/issues/39 (predecessor issue, closed → migrated to #1)
 - https://github.com/jgstew/tools/blob/master/bash/install_bigfix.sh
 - https://github.com/bigfix/bfdocker
+- https://github.com/jgstew/tools/blob/master/Python/bigfix_client_msi_clientsettings.py
