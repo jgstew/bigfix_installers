@@ -15,11 +15,15 @@
 #  with "NotASignedMessage" - "started and wrote its log" is the strongest
 #  honest assertion possible without a real deployment masthead.
 #
-# Tests (two chains, run IN PARALLEL; each chain is internally ordered because
+# Tests (three chains, run IN PARALLEL; each chain is internally ordered because
 #  the bootstrap target install consumes the build phase's dist/ output):
-#   deb chain:  deb-build -> deb-bootstrap
-#   rpm chain:  rpm-build -> rpm-bootstrap   (target has no systemd, so this
-#               exercises the direct-launch shim the vendor rpm lacks entirely)
+#   deb chain:  deb-build -> deb-bootstrap    (debian:12)
+#   rpm chain:  rpm-build -> rpm-bootstrap    (almalinux:9.9, vendor rhe7 rpm)
+#   sle chain:  sle-build -> sle-bootstrap    (opensuse/leap:15.0, vendor sle12
+#               rpm; its rpm 4.14.1 cannot read zstd payloads, so this guards
+#               the generator's gzip payload)
+#  Neither rpm target has systemd, so both exercise the direct-launch shim the
+#  vendor rpm lacks entirely.
 #
 # Output is streamed live to the terminal (prefixed [test-name]) AND tee'd to
 #  per-test log files in logs/ (override with E2E_LOGDIR). Containers are named
@@ -35,21 +39,24 @@
 #  to software.bigfix.com and docker hub.
 # Usage:
 #   bash tests/test_bootstrap_e2e.sh
-#   URLVERSION=11.0.6.137 overrides the vendor agent version under test.
+#   URLVERSION=11.0.7.74 overrides the vendor agent version under test.
 # Exits 0 if all tests pass, 1 otherwise.
 set -u
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-URLVERSION="${URLVERSION:-11.0.6.137}"
+URLVERSION="${URLVERSION:-11.0.7.74}"
 URLMAJORMINOR="$(echo "$URLVERSION" | awk -F. '{print $1 $2}')"
 PLATFORM=linux/amd64
 VENDOR_DEB="BESAgent-$URLVERSION-ubuntu18.amd64.deb"
 VENDOR_RPM="BESAgent-$URLVERSION-rhe7.x86_64.rpm"
+VENDOR_SLE="BESAgent-$URLVERSION-sle12.x86_64.rpm"
 
 # vendor downloads are cached in downloads/, companion output goes to dist/,
 #  per-test logs to logs/ (all gitignored)
 LOGDIR="${E2E_LOGDIR:-$REPO/logs}"
-mkdir -p "$REPO/downloads" "$REPO/dist" "$LOGDIR"
+# the rhe7 and sle12 companions share a file name, so the sle one is built into
+#  its own dist subdirectory
+mkdir -p "$REPO/downloads" "$REPO/dist/sle" "$LOGDIR"
 
 # run one test phase: stream its output to the terminal (prefixed with the
 #  test name, so the parallel chains stay readable) AND to $LOGDIR/<name>.log,
@@ -154,28 +161,49 @@ $ASSERT_TARGET
 "
 }
 
-rpm_chain() {
-  run_logged rpm-build \
-    docker run --rm --name e2e-rpm-build --platform "$PLATFORM" -v "$REPO:/repo" "$RPM_BUILD_IMG" bash -c "
+# rpm-family chain: <build-test> <bootstrap-test> <vendor rpm> <dist dir>
+#  <target image> <install command (vendor + companion paths appended)>
+rpm_family_chain() {
+  local build="$1" boot="$2" vendor="$3" dist="$4" image="$5" install="$6"
+  local companion="besagent-bootstrap-$URLVERSION-1.x86_64.rpm"
+  run_logged "$build" \
+    docker run --rm --name "e2e-$build" --platform "$PLATFORM" -v "$REPO:/repo" "$RPM_BUILD_IMG" bash -c "
 set -e
 cd /repo/downloads
-[ -f $VENDOR_RPM ] || curl -fSO https://software.bigfix.com/download/bes/$URLMAJORMINOR/$VENDOR_RPM
-bash /repo/rpm/make_besagent_bootstrap.sh /repo/downloads/$VENDOR_RPM /repo/dist
+[ -f $vendor ] || curl -fSO https://software.bigfix.com/download/bes/$URLMAJORMINOR/$vendor
+bash /repo/rpm/make_besagent_bootstrap.sh /repo/downloads/$vendor /repo/$dist
 # the companion must declare the key omitted soname
-rpm -qp --requires /repo/dist/besagent-bootstrap-$URLVERSION-1.x86_64.rpm | grep -q 'libstdc++.so.6' \
+rpm -qp --requires /repo/$dist/$companion | grep -q 'libstdc++.so.6' \
   || { echo 'FAIL: companion rpm does not require libstdc++.so.6'; exit 1; }
 echo 'PASS: companion rpm requires libstdc++.so.6()(64bit)'
+# a zstd payload is unreadable by rpm < 4.14.2 (e.g. openSUSE Leap 15.0)
+if rpm -qp --requires /repo/$dist/$companion | grep -q PayloadIsZstd; then
+  echo 'FAIL: companion rpm has a zstd payload (unreadable by older rpm)'; exit 1
+fi
+echo 'PASS: companion rpm payload is not zstd'
 " || return  # bootstrap phase consumes the build output; skip it on failure
 
-  run_logged rpm-bootstrap \
-    docker run --rm --name e2e-rpm-bootstrap --platform "$PLATFORM" -v "$REPO:/repo:ro" almalinux:9 bash -c "
+  run_logged "$boot" \
+    docker run --rm --name "e2e-$boot" --platform "$PLATFORM" -v "$REPO:/repo:ro" "$image" bash -c "
 set -e
 $STAGE_TARGET
-cp /repo/dist/besagent-bootstrap-$URLVERSION-1.x86_64.rpm /work/
+cp /repo/$dist/$companion /work/
 cd /work
-dnf install -y /repo/downloads/$VENDOR_RPM ./besagent-bootstrap-$URLVERSION-1.x86_64.rpm
+$install /repo/downloads/$vendor ./$companion
 $ASSERT_TARGET
 "
+}
+
+rpm_chain() {
+  rpm_family_chain rpm-build rpm-bootstrap "$VENDOR_RPM" dist \
+    almalinux:9.9 "dnf install -y"
+}
+
+# Leap 15.0 is EOL (its repo signing key expired in 2024) and the vendor rpm is
+#  unsigned, hence --no-gpg-checks / --allow-unsigned-rpm
+sle_chain() {
+  rpm_family_chain sle-build sle-bootstrap "$VENDOR_SLE" dist/sle \
+    opensuse/leap:15.0 "zypper --non-interactive --no-gpg-checks install --allow-unsigned-rpm"
 }
 
 # clear stale exit markers, then run the two chains in parallel
@@ -184,12 +212,14 @@ deb_chain &
 DEB_PID=$!
 rpm_chain &
 RPM_PID=$!
-wait "$DEB_PID" "$RPM_PID"
+sle_chain &
+SLE_PID=$!
+wait "$DEB_PID" "$RPM_PID" "$SLE_PID"
 
 echo
 echo "==== RESULTS ===="
 FAILURES=0
-for t in deb-build deb-bootstrap rpm-build rpm-bootstrap; do
+for t in deb-build deb-bootstrap rpm-build rpm-bootstrap sle-build sle-bootstrap; do
   if [ ! -f "$LOGDIR/$t.exit" ]; then
     echo "$t: SKIP (earlier phase in its chain failed)"
     FAILURES=$((FAILURES + 1))
