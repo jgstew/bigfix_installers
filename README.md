@@ -155,11 +155,15 @@ besclient-setup: starting /opt/BESClient/bin/BESClient directly (no working serv
 bash tests/test_bootstrap_e2e.sh
 ```
 
-Runs four Docker checks (amd64; emulated on other hosts) as two parallel
+Runs six Docker checks (amd64; emulated on other hosts) as three parallel
 chains: **deb** (build the companions + assert the computed Depends → install
-vendor+companion on a fresh `debian:12` target) and **rpm** (build + assert the
-soname Requires → install on a fresh `almalinux:9` target; no systemd, so this
-exercises the direct-launch shim). Each target install asserts:
+vendor+companion on a fresh `debian:12` target), **rpm** (build from the `rhe7`
+vendor rpm + assert the soname Requires → install on a fresh `almalinux:9.9`
+target) and **sle** (the same from the `sle12` vendor rpm → install on a fresh
+`opensuse/leap:15.0` target with zypper). The rpm builds also assert the
+companion's payload is not zstd: rpm < 4.14.2, such as Leap 15.0's, can't unpack
+zstd, so the generator forces gzip. Neither rpm target has systemd, so both
+exercise the direct-launch shim. Each target install asserts:
 `besclient.config` generated from the staged cfg, `ldd` reports no missing
 libraries, and the client started and wrote its log. Output streams live to the
 terminal (prefixed `[test-name]`) and to per-test files in `logs/`; containers

@@ -153,7 +153,13 @@ install -m 755 %{_sourcedir}/besclient-setup %{buildroot}/usr/sbin/besclient-set
 EOF
 } > "$SPEC"
 
+# Force a gzip payload: modern build hosts (EL9, Fedora) default to zstd, which
+#  rpm < 4.14.2 cannot unpack (e.g. openSUSE Leap 15.0 has rpm 4.14.1 and fails
+#  mid-transaction with "cpio: Bad magic", after the vendor rpm is already in).
+#  gzip is readable by every rpm version the vendor packages target, and the
+#  payload here is a few KB, so the compression ratio does not matter.
 rpmbuild --define "_topdir $WORK/rpmbuild" --define "_sourcedir $WORK/SOURCES" \
+  --define "_binary_payload w9.gzdio" \
   --quiet -bb "$SPEC"
 
 mkdir -p "$OUTDIR"
